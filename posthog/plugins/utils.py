@@ -13,6 +13,14 @@ from django.conf import settings
 
 import requests
 
+# Bound every outbound call to GitHub / GitLab / npm so a stalled upstream can't hang the
+# request worker forever. ``parse_url(..., get_latest_if_none=True)`` and ``download_plugin_archive``
+# run synchronously in the plugin create/update request path, so an unbounded request there ties up
+# a worker until the OS gives up (potentially minutes), and repeated calls exhaust the worker pool.
+# Tuple is (connect timeout, read timeout between chunks), so a large but steady archive download is
+# unaffected while a dead connection is capped.
+PLUGIN_FETCH_TIMEOUT_SECONDS: tuple[int, int] = (10, 30)
+
 
 def parse_github_url(url: str, get_latest_if_none=False) -> Optional[dict[str, Optional[str]]]:
     url, private_token = split_url_and_private_token(url)
@@ -54,7 +62,7 @@ def parse_github_url(url: str, get_latest_if_none=False) -> Optional[dict[str, O
                     parsed["tag"] or "",
                     parsed["path"] or "",
                 )
-                commits = requests.get(commits_url, headers=headers).json()
+                commits = requests.get(commits_url, headers=headers, timeout=PLUGIN_FETCH_TIMEOUT_SECONDS).json()
 
                 if isinstance(commits, dict):
                     raise Exception(commits.get("message"))
@@ -111,7 +119,7 @@ def parse_gitlab_url(url: str, get_latest_if_none=False) -> Optional[dict[str, O
             commits_url = "https://gitlab.com/api/v4/projects/{}/repository/commits".format(
                 quote(parsed["project"], safe="")
             )
-            commits = requests.get(commits_url, headers=headers).json()
+            commits = requests.get(commits_url, headers=headers, timeout=PLUGIN_FETCH_TIMEOUT_SECONDS).json()
             if len(commits) > 0 and commits[0].get("id", None):
                 parsed["tag"] = commits[0]["id"]
             else:
@@ -155,6 +163,7 @@ def parse_npm_url(url: str, get_latest_if_none=False) -> Optional[dict[str, Opti
             details = requests.get(
                 "https://registry.npmjs.org/{}/latest".format(parsed["pkg"]),
                 headers=headers,
+                timeout=PLUGIN_FETCH_TIMEOUT_SECONDS,
             ).json()
             parsed["tag"] = details["version"]
         except Exception:
@@ -232,7 +241,7 @@ def download_plugin_archive(url: str, tag: Optional[str] = None) -> bytes:
     else:
         raise Exception("Unknown Repository Format")
 
-    response = requests.get(url, headers=headers)
+    response = requests.get(url, headers=headers, timeout=PLUGIN_FETCH_TIMEOUT_SECONDS)
     if not response.ok:
         raise Exception("Could not download archive from {}".format(parsed_url["type"]))
 
